@@ -1,0 +1,16 @@
+cat > .gitignore <<'EOF'
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# OS
+.DS_Store
+
+# Large KB file (do not commit)
+backend/data/knowledge_base.csv
+EOF
