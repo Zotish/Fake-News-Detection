@@ -1,13 +1,18 @@
 import os
-from fastapi import FastAPI
+import ssl
+# pyrefly: ignore [missing-import]
+import nltk
+# pyrefly: ignore [missing-import]
+from fastapi import FastAPI, HTTPException
+# pyrefly: ignore [missing-import]
 from fastapi.middleware.cors import CORSMiddleware
 
 from .schemas import PredictRequest, PredictResponse
 from .model_loader import FakeNewsPredictor
 from .kb import KnowledgeBase
-from .verify import word_by_word_match
+from .verify import word_by_word_match, semantic_match, load_sentence_model
 
-app = FastAPI(title="Fake News Detector API", version="3.1.0")
+app = FastAPI(title="Fake News Detector API", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -53,8 +58,31 @@ def model_to_label(prob: float):
 @app.on_event("startup")
 def load_assets():
     global predictor, kb
+    
+    # Ensure NLTK data exists for semantic matching
+    try:
+        # Bypass SSL for Mac environments
+        ssl._create_default_https_context = ssl._create_unverified_context
+        nltk.download('wordnet', quiet=True)
+        nltk.download('omw-1.4', quiet=True)
+        nltk.download('averaged_perceptron_tagger_eng', quiet=True)
+        nltk.download('averaged_perceptron_tagger', quiet=True)
+        nltk.download('punkt_tab', quiet=True)
+        nltk.download('punkt', quiet=True)
+    except Exception as e:
+        print(f"Warning: NLTK download failed: {e}")
+
     predictor = FakeNewsPredictor()
     kb = KnowledgeBase(KB_PATH)
+
+    # Preload sentence transformer model (avoids cold-start on first request)
+    try:
+        print("Loading sentence embedding model...")
+        load_sentence_model()
+        print("Sentence model loaded successfully.")
+    except Exception as e:
+        print(f"Warning: Sentence model load failed: {e}")
+
 
 
 @app.get("/health")
@@ -65,6 +93,9 @@ def health():
 @app.post("/predict", response_model=PredictResponse)
 def predict(req: PredictRequest):
     global predictor, kb
+
+    if predictor is None or kb is None:
+        raise HTTPException(status_code=500, detail="Backend assets not initialized.")
 
     text = req.text.strip()
 
@@ -99,21 +130,32 @@ def predict(req: PredictRequest):
             },
         )
 
-    # 3) Strict word-by-word match (input vs matched claim)
+    # 3) Verification: Strict Match + Semantic Match (Synonyms)
     wmatch = word_by_word_match(text, matched_text)
+    smatch = semantic_match(text, matched_text, threshold=0.78) # Meaning check
 
-    # 4) FINAL = AND(model_label_is_true, wmatch)
-    model_is_true = (model_label == "TRUE")
-    final_is_true = bool(model_is_true and wmatch)
+    # 4) FINAL LOGIC (MEANING BASED)
+    # If it's an EXACT match OR the meaning is significantly similar (synonyms), trust the KB label
+    if wmatch or smatch:
+        final_label = matched_label
+        final_is_true = (final_label == "TRUE")
+        reason = f"{'Exact' if wmatch else 'Semantic'} match found in Knowledge Base (Label: {matched_label})."
+    else:
+        # High similarity in KB but meaning or entities differ => Manipulation
+        final_label = "FALSE"
+        final_is_true = False
+        reason = "Meaning mismatch or manipulation detected (important entities like names or context differ)."
 
-    final_label = "TRUE" if final_is_true else "FALSE"
-
-    # confidence (simple): if true, combine kb score & model confidence; if false, still provide a number
-    combined = max(0.0, min(1.0, score * model_conf))
+    # confidence: if exact match, trust score; if partial, combine with model disagreement
+    if wmatch:
+        combined = round(score, 4)
+    else:
+        # If it's a partial match, we are confident it's fake if it deviates from a known true fact
+        combined = round(max(score, model_conf), 4)
 
     return PredictResponse(
         label=final_label,
-        confidence=round(combined, 4),
+        confidence=combined,
         model_label=model_label,
         model_confidence=round(model_conf, 4),
         probability_fake=round(probability_fake, 4),
@@ -123,11 +165,12 @@ def predict(req: PredictRequest):
         matched_label=matched_label,
         word_by_word_match=bool(wmatch),
         verified=bool(final_is_true),
-        reason=None if final_is_true else "Final = AND(model_label==TRUE, word_by_word_match==True) => FALSE",
+        reason=reason,
         analysis={
-            "final_rule": "FINAL_TRUE = (model_label == TRUE) AND (word_by_word_match == True)",
-            "model_is_true": model_is_true,
+            "final_rule": "IF (wmatch OR smatch) THEN KB_LABEL ELSE FALSE",
+            "model_is_true": (model_label == "TRUE"),
             "word_by_word_match": bool(wmatch),
+            "semantic_match": bool(smatch),
             "final_is_true": final_is_true,
         },
     )
